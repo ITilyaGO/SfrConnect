@@ -98,7 +98,6 @@ public sealed partial class SfrStation
                     // Do not reuse a partial scan after contact is lost.
                     plan.Clear();
                     lastOccupiedCell = 5;
-                    if (normalize) plan.Add((4, new byte[] { 5, 0, 0, 0 }));
                     for (int cell = 2; cell <= 127; cell++)
                     {
                         if (cell is 3 or 4) continue;
@@ -116,6 +115,9 @@ public sealed partial class SfrStation
                 }, "Очистка: подготовка", cancellationToken);
                 if (preparationError is not null)
                     return SfrNumberAssignmentResult.PreparationFailed(newNumber, preparationError);
+                // Erase from the tail so interruption does not punch holes at the start
+                // of a previously contiguous record sequence. Commit service metadata afterwards.
+                plan.Sort((left, right) => right.Cell.CompareTo(left.Cell));
                 // Keep the boundary from the completed full scan; cell 04 is not the source of this limit.
                 byte lastClearCell = !normalize && clearMode == SfrClearMode.ThroughLastNonEmptyCell
                     ? lastOccupiedCell : (byte)127;
@@ -130,7 +132,7 @@ public sealed partial class SfrStation
                 byte[] desiredNumber = newNumber.HasValue || normalize ? SfrProtocol.EncodeCardNumber(resultNumber) : snapshot.NumberCell;
                 if (!desiredNumber.AsSpan().SequenceEqual(numberCell)) plan.Add((3, desiredNumber));
                 byte[] clearedHeader = [5, 0, 0, 0];
-                if (!normalize && !header.AsSpan().SequenceEqual(clearedHeader)) plan.Add((4, clearedHeader));
+                if (!header.AsSpan().SequenceEqual(clearedHeader)) plan.Add((4, clearedHeader));
                 var newMarker = CreateTimeMarker();
                 plan.Add((1, newMarker));
 
@@ -156,7 +158,7 @@ public sealed partial class SfrStation
                     if (!acknowledged)
                     {
                         log?.Invoke($"ЭТАП · Очистка: проверка ячейки {item.Cell:X2} · ответ 2A 08; проверяем чтением, запись не повторяется.");
-                        var error = VerifyClearCell(item.Cell, item.Data,
+                        var error = VerifyWrittenCell(item.Cell, item.Data,
                             item.Cell == 1 ? newMarker : snapshot.Marker,
                             item.Cell == 4 ? item.Data : expectedHeader);
                         if (error is not null)
@@ -169,7 +171,7 @@ public sealed partial class SfrStation
                     {
                         var readback = ReadCell(item.Cell);
                         var error = readback is null
-                            ? VerifyClearCell(item.Cell, item.Data,
+                            ? VerifyWrittenCell(item.Cell, item.Data,
                                 item.Cell == 1 ? newMarker : snapshot.Marker,
                                 item.Cell == 4 ? item.Data : expectedHeader)
                             : readback.AsSpan().SequenceEqual(item.Data) ? null
@@ -226,7 +228,7 @@ public sealed partial class SfrStation
     {
         var firstMarker = ReadCell(1);
         if (firstMarker is null) return (true, "Чип недоступен перед итоговой проверкой очистки.");
-        if (!firstMarker.AsSpan().SequenceEqual(marker)) return (false, "Маркер чипа изменился после очистки.");
+        if (!firstMarker.AsSpan().SequenceEqual(marker)) return (false, "Маркер чипа изменился после записи.");
         byte[] empty = new byte[4];
         for (int cell = 2; cell <= lastClearCell; cell++)
         {
@@ -240,24 +242,24 @@ public sealed partial class SfrStation
         return CheckWrittenNumber(marker, number, header);
     }
 
-    private string? VerifyClearCell(byte cell, byte[] desired, byte[] expectedMarker, byte[] expectedHeader)
+    private string? VerifyWrittenCell(byte cell, byte[] desired, byte[] expectedMarker, byte[] expectedHeader)
         => VerifyWithRetries(() =>
         {
-            var unavailable = (true, (string?)$"Чип недоступен при проверке ячейки {cell:X2} после очистки.");
+            var unavailable = (true, (string?)$"Чип недоступен при проверке ячейки {cell:X2} после записи.");
             var marker = ReadCell(1);
             if (marker is null) return unavailable;
-            if (!marker.AsSpan().SequenceEqual(expectedMarker)) return (false, "Маркер чипа изменился при очистке.");
+            if (!marker.AsSpan().SequenceEqual(expectedMarker)) return (false, "Маркер чипа изменился при записи.");
             var header = ReadCell(4);
             if (header is null) return unavailable;
-            if (!header.AsSpan().SequenceEqual(expectedHeader)) return (false, "Заголовок чипа не совпадает с ожидаемым после очистки.");
+            if (!header.AsSpan().SequenceEqual(expectedHeader)) return (false, "Заголовок чипа не совпадает с ожидаемым после записи.");
             var data = cell == 4 ? header : cell == 1 ? marker : ReadCell(cell);
             if (data is null) return unavailable;
             if (!data.AsSpan().SequenceEqual(desired)) return (false, $"Ячейка {cell:X2} не совпадает с записываемыми данными.");
             var finalMarker = ReadCell(1);
             if (finalMarker is null) return unavailable;
             return finalMarker.AsSpan().SequenceEqual(expectedMarker)
-                ? (false, (string?)null) : (false, "Маркер чипа изменился во время проверки очистки.");
-        }, $"Очистка: проверка ячейки {cell:X2}");
+                ? (false, (string?)null) : (false, "Маркер чипа изменился во время проверки записи.");
+        }, $"Проверка ячейки {cell:X2}");
 
     private static byte[] CreateTimeMarker() =>
         Convert.FromHexString("00" + DateTime.Now.ToString("HHmmss", CultureInfo.InvariantCulture));

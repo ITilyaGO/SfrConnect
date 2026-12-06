@@ -42,14 +42,15 @@ public partial class SfrCardMaintenanceTests
     }
 
     [Fact]
-    public void FailedServiceHeaderVerificationStopsBeforeErasingCommands()
+    public void FailedServiceHeaderVerificationStopsBeforeMarkerCommit()
     {
         using var transport = new CardMemory { IgnoreWriteCell = 4 };
         transport.Cells[4] = [0, 1, 0, 0];
         using var station = new SfrStation(transport);
         Assert.Throws<SfrCardUpdateUnverifiedException>(() => station.ClearCard());
-        Assert.Equal(4, Assert.Single(transport.Mutations)[4]);
-        Assert.Equal(241, transport.Cells[5][0]);
+        Assert.Equal(new byte[] { 6, 5, 2, 4 }, transport.Mutations.Select(q => q[4]));
+        Assert.Equal(new byte[4], transport.Cells[5]);
+        Assert.Equal(new byte[] { 0, 1, 0, 0 }, transport.Cells[4]);
     }
 
     [Fact]
@@ -187,16 +188,16 @@ public partial class SfrCardMaintenanceTests
     }
 
     [Fact]
-    public async Task AssignmentWithoutClearOnlyChangesNumberAndTimeMarker()
+    public async Task AssignmentWithoutClearPreservesPunchArea()
     {
         using var transport = new CardMemory();
         var before = transport.Cells.Select(cell => cell.ToArray()).ToArray();
         using var station = new SfrStation(transport);
         var result = await new SfrNumberWriter(station).AssignAsync(3);
         Assert.False(result.CardCleared);
-        Assert.Equal(new byte[] { 3, 1 }, transport.Mutations.Select(r => r[4]));
+        Assert.Equal(new byte[] { 3, 2, 5, 4, 1 }, transport.Mutations.Select(r => r[4]));
         for (int i = 0; i < before.Length; i++)
-            if (i is not 1 and not 3) Assert.Equal(before[i], transport.Cells[i]);
+            if (i == 0 || i >= 6) Assert.Equal(before[i], transport.Cells[i]);
     }
 
     [Fact]
@@ -238,7 +239,7 @@ public partial class SfrCardMaintenanceTests
         Assert.False(error.Success);
         Assert.Equal(SfrAssignmentFailure.ClearUnverified, error.Failure);
         Assert.Equal(3, error.RequestedNumber);
-        Assert.Equal((byte)2, error.LastAttemptedCell);
+        Assert.Equal((byte)6, error.LastAttemptedCell);
         Assert.Single(transport.Mutations);
         Assert.DoesNotContain(transport.Requests, request => request[3] == 3);
         Assert.Throws<InvalidOperationException>(() => station.ReadCardNumber());
@@ -256,7 +257,7 @@ public partial class SfrCardMaintenanceTests
         Assert.False(result.Success);
         Assert.Equal(SfrAssignmentFailure.ClearUnverified, result.Failure);
         Assert.False(result.RequiresReconnect);
-        Assert.Single(transport.Mutations);
+        Assert.Equal(new byte[] { 6, 5, 2 }, transport.Mutations.Select(q => q[4]));
         Assert.DoesNotContain(transport.Requests, r => r[3] == 3);
     }
 
@@ -294,7 +295,7 @@ public partial class SfrCardMaintenanceTests
         transport.Cells[4] = [5, 5, 5, 5];
         using var station = new SfrStation(transport, verificationClock: clock, verificationDelay: delay =>
         {
-            Assert.Single(transport.Mutations);
+            Assert.Equal(new byte[] { 6, 5, 2, 3, 4 }, transport.Mutations.Select(q => q[4]));
             clock.Advance(delay);
             if (clock.Milliseconds >= 4200) transport.Present = true;
         });
@@ -302,7 +303,7 @@ public partial class SfrCardMaintenanceTests
         Assert.True(result.Success);
         Assert.True(result.SignalSent);
         Assert.Equal(4200, clock.Milliseconds);
-        Assert.Equal(4, transport.Mutations[0][4]);
+        Assert.Equal(new byte[] { 6, 5, 2, 3, 4, 1 }, transport.Mutations.Select(q => q[4]));
         Assert.All(transport.Mutations.GroupBy(r => r[4]), group => Assert.Single(group));
     }
 
@@ -321,7 +322,7 @@ public partial class SfrCardMaintenanceTests
         Assert.False(result.Success);
         Assert.False(result.RequiresReconnect);
         Assert.Equal(SfrAssignmentFailure.ClearUnverified, result.Failure);
-        Assert.Equal((byte)4, result.LastAttemptedCell);
+        Assert.Equal((byte)6, result.LastAttemptedCell);
         Assert.Equal(5000, clock.Milliseconds);
         Assert.Single(transport.Mutations);
         Assert.DoesNotContain(transport.Requests, r => r[3] == 3);
@@ -330,7 +331,7 @@ public partial class SfrCardMaintenanceTests
     }
 
     [Fact]
-    public async Task UnchangedServiceHeaderAfter2A08StopsWithoutErasingCommands()
+    public async Task UnchangedServiceHeaderAfter2A08StopsBeforeMarkerCommit()
     {
         using var transport = new CardMemory { WriteReplyCode = 8, IgnoreWriteCell = 4 };
         transport.Cells[4] = [5, 5, 5, 5];
@@ -338,8 +339,8 @@ public partial class SfrCardMaintenanceTests
         var result = await new SfrNumberWriter(station).AssignAsync(45);
         Assert.False(result.Success);
         Assert.False(result.RequiresReconnect);
-        Assert.Single(transport.Mutations);
-        Assert.Equal(241, transport.Cells[5][0]);
+        Assert.Equal(new byte[] { 6, 5, 2, 3, 4 }, transport.Mutations.Select(q => q[4]));
+        Assert.Equal(new byte[4], transport.Cells[5]);
         Assert.DoesNotContain(transport.Requests, r => r[3] == 3);
     }
 
@@ -437,8 +438,8 @@ public partial class SfrCardMaintenanceTests
         Assert.True(result.CardCleared);
         Assert.True(result.SignalSent);
         Assert.Equal(123, result.Card!.Number);
-        Assert.Equal(4, transport.Mutations[0][4]);
-        Assert.Equal(new byte[] { 5, 0, 0, 0 }, transport.Mutations[0][5..9]);
+        Assert.Equal(127, transport.Mutations[0][4]);
+        Assert.Equal(new byte[] { 5, 0, 0, 0 }, transport.Mutations.Single(q => q[4] == 4)[5..9]);
         Assert.Equal(SfrCardKind.Participant, station.ReadCardInfo()!.Kind);
         Assert.All(transport.Cells.Skip(5), cell => Assert.Equal(new byte[4], cell));
         Assert.Equal(new byte[4], transport.Cells[2]);
@@ -500,7 +501,7 @@ public partial class SfrCardMaintenanceTests
         var error = await new SfrNumberWriter(station).AssignAsync(123);
         Assert.False(error.Success);
         Assert.Equal(SfrAssignmentFailure.ClearUnverified, error.Failure);
-        Assert.Equal((byte)4, error.LastAttemptedCell);
+        Assert.Equal((byte)6, error.LastAttemptedCell);
         Assert.Single(transport.Mutations);
         Assert.DoesNotContain(transport.Requests, request => request[3] == 3);
     }
@@ -524,7 +525,7 @@ public partial class SfrCardMaintenanceTests
         public byte? LoseWriteAckCell { get; init; }
         public byte WriteReplyCode { get; init; } = 0x55;
         public bool Present { get; set; } = true;
-        public byte? IgnoreWriteCell { get; init; }
+        public byte? IgnoreWriteCell { get; set; }
         public override int ReadTimeout { get; set; }
 
         public CardMemory(int count = 128)

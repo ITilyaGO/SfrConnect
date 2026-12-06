@@ -130,7 +130,7 @@ public sealed partial class SfrStation : IDisposable
     }
 
     /// <summary>
-    /// For participant cards, updates the number and time marker, preserving punches. Service/allowed unknown cards are cleared and converted.
+    /// For participant cards, resets cells 02/04/05 like SFR phone and updates number/time, preserving cells 06..7F. Service/allowed unknown cards are fully cleared and converted.
     /// The caller does not need to know the current number.
     /// </summary>
     public SfrCardNumber WriteCardNumber(int newNumber) => WriteCardNumberCore(null, newNumber);
@@ -202,12 +202,37 @@ public sealed partial class SfrStation : IDisposable
                     if (!acknowledged)
                         log?.Invoke("ЭТАП · Проверка записи · получен ответ 2A 08 вместо подтверждения. Проверяем данные чтением; запись не повторяется.");
 
-                    var verificationError = VerifyNumberWithRetries(snapshot.Marker, desiredCell);
+                    var verificationError = VerifyNumberWithRetries(snapshot.Marker, desiredCell, snapshot.Header);
                     if (verificationError is not null)
                     {
                         return SfrNumberAssignmentResult.Unverified(newNumber,
                             acknowledged ? verificationError : $"Ответ записи 2A 08. {verificationError}");
                     }
+                }
+
+                // Match SFR phone without formatting: discard the beacon container/start,
+                // reset the counter, but leave all punch cells 06..7F untouched.
+                // Commit the counter after clearing the service data, and the marker last.
+                byte[] preparedHeader = [5, 0, 0, 0];
+                var expectedHeader = snapshot.Header!;
+                (byte Cell, byte[] Data)[] serviceUpdates =
+                    [(2, new byte[4]), (5, new byte[4]), (4, preparedHeader)];
+                foreach (var item in serviceUpdates)
+                {
+                    if (!writeAttempted) cancellationToken.ThrowIfCancellationRequested();
+                    lastAttemptedCell = item.Cell;
+                    writeAttempted = true;
+                    var request = SfrProtocol.CreateWriteReport(item.Cell, item.Data);
+                    log?.Invoke($"Подготовка чипа без очистки отметок: запись ячейки {item.Cell:X2}.");
+                    log?.Invoke($"TX попытка ({request.Length} байт): {Convert.ToHexString(request)}");
+                    stream.Write(request, 0, request.Length);
+                    var acknowledged = ReadWriteResponse(allowUnconfirmedReadback: true);
+                    var targetHeader = item.Cell == 4 ? preparedHeader : expectedHeader;
+                    var error = VerifyWrittenCell(item.Cell, item.Data, snapshot.Marker, targetHeader);
+                    if (error is not null)
+                        return SfrNumberAssignmentResult.Unverified(newNumber,
+                            acknowledged ? error : $"Ответ записи 2A 08. {error}", item.Cell);
+                    expectedHeader = targetHeader;
                 }
 
                 // Update the marker even when the number already matches. After any mutation,
@@ -223,7 +248,7 @@ public sealed partial class SfrStation : IDisposable
                 var markerAcknowledged = ReadWriteResponse(allowUnconfirmedReadback: true);
                 if (!markerAcknowledged)
                     log?.Invoke("ЭТАП · Проверка метки времени · ответ 2A 08; проверяем чтением, запись не повторяется.");
-                var markerError = VerifyNumberWithRetries(newMarker, desiredCell);
+                var markerError = VerifyWithRetries(() => CheckPreparedCard(newMarker, desiredCell, preparedHeader), "Проверка подготовки чипа");
                 if (markerError is not null)
                     return SfrNumberAssignmentResult.Unverified(newNumber,
                         markerAcknowledged ? markerError : $"Ответ записи метки 2A 08. {markerError}", 1);
@@ -261,8 +286,25 @@ public sealed partial class SfrStation : IDisposable
         }
     }
 
-    private string? VerifyNumberWithRetries(byte[] marker, byte[] number)
-        => VerifyWithRetries(() => CheckWrittenNumber(marker, number), "Проверка записи");
+    private string? VerifyNumberWithRetries(byte[] marker, byte[] number, byte[]? expectedHeader = null)
+        => VerifyWithRetries(() => CheckWrittenNumber(marker, number, expectedHeader), "Проверка записи");
+
+    private (bool Unavailable, string? Error) CheckPreparedCard(byte[] marker, byte[] number, byte[] header)
+    {
+        var identity = CheckWrittenNumber(marker, number, header);
+        if (identity.Error is not null) return identity;
+        foreach (byte cell in new byte[] { 2, 5 })
+        {
+            var data = ReadCell(cell);
+            if (data is null) return (true, $"Чип недоступен при проверке ячейки {cell:X2}.");
+            if (data.Any(value => value != 0))
+                return (false, $"Ячейка {cell:X2} не очищена при подготовке чипа.");
+        }
+        var finalMarker = ReadCell(1);
+        if (finalMarker is null) return (true, "Чип недоступен при завершающей проверке маркера.");
+        return finalMarker.AsSpan().SequenceEqual(marker)
+            ? (false, null) : (false, "Маркер чипа изменился во время проверки подготовки.");
+    }
 
     private string? VerifyWithRetries(Func<(bool Unavailable, string? Error)> readCheck, string stage,
         CancellationToken cancellationToken = default)
@@ -299,7 +341,7 @@ public sealed partial class SfrStation : IDisposable
         if (SfrProtocol.ClassifyCard(header) != SfrCardKind.Participant)
             return (false, "Тип чипа изменился после записи.");
         if (expectedHeader is not null && !header.AsSpan().SequenceEqual(expectedHeader))
-            return (false, "Заголовок чипа изменился после очистки.");
+            return (false, "Заголовок чипа не совпадает с ожидаемым после записи.");
         var readback = ReadCell(3);
         if (readback is null) return unavailable;
         if (!readback.AsSpan().SequenceEqual(number)) return (false, "Прочитанный номер не совпадает с записываемым.");
@@ -319,16 +361,17 @@ public sealed partial class SfrStation : IDisposable
         }
     }
 
-    private (byte[] Marker, byte[] NumberCell)? ReadSnapshot(bool participantOnly = false)
+    private (byte[] Marker, byte[] NumberCell, byte[]? Header)? ReadSnapshot(bool participantOnly = false)
     {
         var marker = ReadCell(1);
         if (marker is null)
         {
             return null;
         }
+        byte[]? header = null;
         if (participantOnly)
         {
-            var header = ReadCell(4) ?? throw new SfrCardNotReadyException("Чип убран при проверке типа.");
+            header = ReadCell(4) ?? throw new SfrCardNotReadyException("Чип убран при проверке типа.");
             EnsureParticipant(header);
         }
         var numberCell = ReadCell(3)
@@ -338,7 +381,7 @@ public sealed partial class SfrStation : IDisposable
         {
             throw new SfrCardNotReadyException("Чип убран или его данные изменились во время чтения. Повторите чтение.");
         }
-        return (marker, numberCell);
+        return (marker, numberCell, header);
     }
 
     private bool ReadWriteResponse(bool allowUnconfirmedReadback = false)

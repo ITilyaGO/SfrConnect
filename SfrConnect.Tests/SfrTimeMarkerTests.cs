@@ -54,7 +54,7 @@ public partial class SfrCardMaintenanceTests
         if (sameNumber) Assert.DoesNotContain(transport.Mutations, r => r[4] == 3);
         if (!clear)
             for (int cell = 0; cell < before.Length; cell++)
-                if (cell is not 1 and not 3) Assert.Equal(before[cell], transport.Cells[cell]);
+                if (cell == 0 || cell >= 6) Assert.Equal(before[cell], transport.Cells[cell]);
     }
 
     [Theory]
@@ -98,7 +98,7 @@ public partial class SfrCardMaintenanceTests
         Assert.Equal(returns, result.SignalSent);
         Assert.False(result.RequiresReconnect);
         Assert.Equal(returns ? 4200 : 5000, clock.Milliseconds);
-        Assert.Equal(new byte[] { 3, 1 }, transport.Mutations.Select(r => r[4]));
+        Assert.Equal(new byte[] { 3, 2, 5, 4, 1 }, transport.Mutations.Select(r => r[4]));
         if (!returns) Assert.Equal((byte)1, result.LastAttemptedCell);
     }
 

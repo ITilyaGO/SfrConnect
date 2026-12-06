@@ -77,7 +77,7 @@ public partial class SfrCardMaintenanceTests
         {
             OnRequest = (memory, request) =>
             {
-                if (!lost && memory.Mutations.Count == 1 && request[3] == 1 && request[4] == 2)
+                if (!lost && memory.Mutations.Count == 1 && request[3] == 1 && request[4] == 6)
                 { lost = true; memory.Present = false; }
             }
         };

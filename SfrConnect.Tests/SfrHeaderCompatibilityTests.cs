@@ -25,15 +25,15 @@ public partial class SfrCardMaintenanceTests
         Assert.True(result.SignalSent);
         Assert.False(result.CardCleared);
         Assert.Equal(123, result.Card!.Number);
-        Assert.Equal(new byte[] { 3, 1 }, transport.Mutations.Select(r => r[4]));
+        Assert.Equal(new byte[] { 3, 2, 5, 4, 1 }, transport.Mutations.Select(r => r[4]));
         for (int cell = 0; cell < before.Length; cell++)
-            if (cell is not 1 and not 3) Assert.Equal(before[cell], transport.Cells[cell]);
+            if (cell == 0 || cell >= 6) Assert.Equal(before[cell], transport.Cells[cell]);
     }
 
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task ParticipantMetadataIsResetOnlyWhenClearing(bool assign)
+    public async Task ParticipantMetadataIsResetWhenClearing(bool assign)
     {
         using var transport = new CardMemory();
         transport.Cells[4] = [6, 0, 0xF0, 0];
@@ -98,7 +98,7 @@ public partial class SfrCardMaintenanceTests
         Assert.Equal(new byte[] { 5, 0, 0, 0 }, transport.Cells[4]);
         Assert.Equal(new byte[4], transport.Cells[2]);
         Assert.All(transport.Cells.Skip(5), cell => Assert.Equal(new byte[4], cell));
-        Assert.Equal(4, transport.Mutations[0][4]);
+        Assert.Equal(126, transport.Mutations[0][4]);
         Assert.All(transport.Mutations.GroupBy(r => r[4]), group => Assert.Single(group));
         Assert.Contains(logs, line => line.Contains("Unknown") && line.Contains(header));
         Assert.Equal(SfrCardKind.Participant, station.ReadCardInfo()!.Kind);
@@ -148,9 +148,10 @@ public partial class SfrCardMaintenanceTests
         Assert.False(result.Success);
         Assert.True(result.CardMayHaveChanged);
         Assert.False(result.RequiresReconnect);
-        Assert.Equal(4, Assert.Single(transport.Mutations)[4]);
+        Assert.Equal(new byte[] { 6, 5, 2, 3, 4 }, transport.Mutations.Select(q => q[4]));
         Assert.DoesNotContain(transport.Requests, r => r[3] == 3);
 
+        transport.IgnoreWriteCell = null;
         transport.Cells[4] = [6, 0, 0xF0, 0];
         var next = await writer.AssignAsync(321);
         Assert.True(next.Success);
@@ -174,7 +175,7 @@ public partial class SfrCardMaintenanceTests
         var result = await writer.AssignAsync(123);
         Assert.True(result.Success);
         Assert.False(result.CardCleared);
-        Assert.Equal(new byte[] { 3, 1 }, transport.Mutations.Select(r => r[4]));
+        Assert.Equal(new byte[] { 3, 2, 5, 4, 1 }, transport.Mutations.Select(r => r[4]));
     }
 
     [Fact]

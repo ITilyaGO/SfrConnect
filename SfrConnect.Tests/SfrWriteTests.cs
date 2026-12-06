@@ -26,7 +26,7 @@ public partial class SfrWriteTests
         using var transport = new ScriptedStream(Snapshot(123));
         using var station = new SfrStation(transport);
         Assert.Equal(123, station.WriteCardNumber(123).Number);
-        Assert.Equal(1, Assert.Single(transport.Writes, report => report[3] == 2)[4]);
+        Assert.Equal(new byte[] { 2, 5, 4, 1 }, transport.Writes.Where(report => report[3] == 2).Select(report => report[4]));
     }
 
     [Fact]
@@ -74,7 +74,7 @@ public partial class SfrWriteTests
         Assert.Equal(Convert.FromHexString("3F09FD02030300000008FE"), write[..11]);
         Assert.Equal(64, write.Length);
         Assert.All(write[11..], value => Assert.Equal(0, value));
-        Assert.Equal(new byte[] { 1, 4, 3, 1, 3, 1, 4, 3, 1, 1, 1, 4, 3, 1 }, transport.Writes.Select(report => report[4]).ToArray());
+        Assert.Equal(new byte[] { 3, 2, 5, 4, 1 }, transport.Writes.Where(report => report[3] == 2).Select(report => report[4]));
         Assert.Contains(log, message => message.Contains("Запись подтверждена повторным чтением"));
     }
 
@@ -137,12 +137,12 @@ public partial class SfrWriteTests
     }
 
     [Fact]
-    public void AlreadyAssignedNumberUpdatesOnlyTimeMarker()
+    public void AlreadyAssignedNumberStillPreparesServiceCells()
     {
         using var transport = new ScriptedStream(Snapshot(3));
         using var station = new SfrStation(transport);
         Assert.Equal(3, station.WriteCardNumber(3, 3).Number);
-        Assert.Equal(1, Assert.Single(transport.Writes, report => report[3] == 2)[4]);
+        Assert.Equal(new byte[] { 2, 5, 4, 1 }, transport.Writes.Where(report => report[3] == 2).Select(report => report[4]));
     }
 
     [Fact]
@@ -257,9 +257,11 @@ public partial class SfrWriteTests
     private sealed class ScriptedStream(params byte[][] responses) : MemoryStream
     {
         private bool headerRequested;
-        private byte[]? writtenMarker;
+        private bool preparing;
+        private byte[] lastMarker = Marker();
         private byte[]? lastNumber;
-        private readonly Queue<byte[]> markerReplies = new();
+        private readonly Dictionary<byte, byte[]> serviceCells = new();
+        private readonly Queue<byte[]> preparedReplies = new();
         private readonly Queue<byte[]> responses = new(responses);
         public List<byte[]> Writes { get; } = [];
         public bool FailWrite { get; init; }
@@ -279,22 +281,32 @@ public partial class SfrWriteTests
             {
                 throw new IOException("USB disconnected during write.");
             }
-            // Number-exchange failures remain scripted; the final marker update uses stored memory.
-            // Marker-specific faults are exercised independently with CardMemory.
-            if (report[3] == 2 && report[4] == 1)
+            // Keep fault scripts for the original number exchange; model the following
+            // service-cell preparation as memory. Its faults are covered by CardMemory tests.
+            if (!preparing && report[3] == 2 && report[4] == 2)
             {
-                writtenMarker = Frame(new byte[] { 1, 1 }.Concat(report[5..9]).ToArray());
-                markerReplies.Enqueue(WriteAcknowledgement());
-                markerReplies.Enqueue(writtenMarker);
-                markerReplies.Enqueue(HeaderReply?.Invoke() ?? Frame(1, 4, 5, 0, 0, 0));
-                markerReplies.Enqueue(lastNumber ?? throw new InvalidOperationException("No number was read before the marker update."));
-                markerReplies.Enqueue(writtenMarker);
+                preparing = true;
+                serviceCells[1] = lastMarker[5..9];
+                serviceCells[3] = (lastNumber ?? throw new InvalidOperationException("Missing number read."))[5..9];
+                serviceCells[4] = [5, 0, 0, 0];
+                serviceCells[2] = new byte[4];
+                serviceCells[5] = new byte[4];
+            }
+            if (preparing)
+            {
+                if (report[3] == 2)
+                {
+                    serviceCells[report[4]] = report[5..9];
+                    preparedReplies.Enqueue(WriteAcknowledgement());
+                }
+                else if (report[3] == 1)
+                    preparedReplies.Enqueue(Frame(new byte[] { 1, report[4] }.Concat(serviceCells[report[4]]).ToArray()));
             }
         }
 
         public override int Read(byte[] buffer, int offset, int count)
         {
-            if (markerReplies.TryDequeue(out var markerReply))
+            if (preparedReplies.TryDequeue(out var markerReply))
             {
                 headerRequested = false;
                 markerReply.CopyTo(buffer, offset);
@@ -312,7 +324,7 @@ public partial class SfrWriteTests
                 throw new TimeoutException("Simulated station timeout.");
             }
             if (response[3] == 1 && response[4] == 3) lastNumber = response;
-            if (writtenMarker is not null && response.AsSpan().SequenceEqual(Marker())) response = writtenMarker;
+            if (response[3] == 1 && response[4] == 1) lastMarker = response;
             response.CopyTo(buffer, offset);
             return response.Length;
         }
